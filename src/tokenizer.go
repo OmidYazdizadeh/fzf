@@ -76,6 +76,8 @@ func (t Token) String() string {
 type Delimiter struct {
 	regex *regexp.Regexp
 	str   *string
+	// ansi is set when the text to split may contain ANSI escape sequences
+	ansi bool
 }
 
 // IsAwk returns true if the delimiter is an AWK-style delimiter
@@ -218,8 +220,155 @@ func Tokenize(text string, delimiter Delimiter) []Token {
 	return withPrefixLengths(tokens, 0)
 }
 
+// ansiSequences appends the ranges of the sequences in the text that are not
+// part of its visible text
+func ansiSequences(text string, sequences [][2]int) [][2]int {
+	for idx := 0; idx < len(text); {
+		start, end := nextAnsiEscapeSequence(text[idx:])
+		if start < 0 {
+			break
+		}
+		start, end = start+idx, end+idx
+		if text[start:end] != "\n" {
+			sequences = append(sequences, [2]int{start, end})
+		}
+		idx = end
+	}
+	return sequences
+}
+
+func withoutSequences(text string, sequences [][2]int) string {
+	var visible strings.Builder
+	visible.Grow(len(text))
+	prev := 0
+	for _, seq := range sequences {
+		visible.WriteString(text[prev:seq[0]])
+		prev = seq[1]
+	}
+	visible.WriteString(text[prev:])
+	return visible.String()
+}
+
+// affectsAwkFields returns whether any of the sequences can change how the text
+// is split into AWK-style fields: by containing whitespace, or by standing
+// between two whitespaces or an end of the text.
+func affectsAwkFields(text string, sequences [][2]int) bool {
+	white := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' }
+	for i := 0; i < len(sequences); i++ {
+		start, end := sequences[i][0], sequences[i][1]
+		if strings.ContainsAny(text[start:end], " \t\n") {
+			return true
+		}
+		// Adjacent sequences make up a single run
+		for i+1 < len(sequences) && sequences[i+1][0] == end {
+			i++
+			if strings.ContainsAny(text[sequences[i][0]:sequences[i][1]], " \t\n") {
+				return true
+			}
+			end = sequences[i][1]
+		}
+		if (start == 0 || white(text[start-1])) && (end == len(text) || white(text[end])) {
+			return true
+		}
+	}
+	return false
+}
+
+// tokenizeAnsi splits a string containing ANSI escape sequences into fields
+// based on its visible text, so that a sequence cannot be counted as a field.
+// A sequence between two fields goes to the latter, and the ones before the
+// first field are moved into it.
+func tokenizeAnsi(text string, delimiter Delimiter) []Token {
+	var buffer [16][2]int
+	sequences := ansiSequences(text, buffer[:0])
+
+	// Splitting the text as it is gives the same fields in the common case, and
+	// is faster
+	if len(sequences) == 0 || delimiter.IsAwk() && !affectsAwkFields(text, sequences) {
+		return Tokenize(text, delimiter)
+	}
+
+	visible := withoutSequences(text, sequences)
+
+	// Returns the position in text of the byte at the given offset of the
+	// visible string, or of the sequences that precede it. Offsets must be
+	// given in ascending order.
+	next, skipped := 0, 0
+	position := func(offset int) int {
+		for next < len(sequences) && sequences[next][0] < offset+skipped {
+			skipped += sequences[next][1] - sequences[next][0]
+			next++
+		}
+		return offset + skipped
+	}
+
+	tokens := Tokenize(visible, delimiter)
+	if len(tokens) == 0 {
+		return tokens
+	}
+
+	// Offset of the first field in the visible string. Only AWK-style
+	// tokenization skips leading characters, and they are all single-byte.
+	offset := int(tokens[0].prefixLength)
+	begin := position(offset)
+	var codes strings.Builder
+	for _, seq := range sequences {
+		if seq[1] > begin {
+			break
+		}
+		codes.WriteString(text[seq[0]:seq[1]])
+	}
+	for i := range tokens {
+		offset += len(tokens[i].text.ToString())
+		end := len(text)
+		if i < len(tokens)-1 {
+			end = position(offset)
+		}
+		part := text[begin:end]
+		if i == 0 {
+			part = codes.String() + part
+		}
+		chars := util.ToChars(stringBytes(part))
+		tokens[i].text = &chars
+		begin = end
+	}
+	return tokens
+}
+
 // StripLastDelimiter removes the trailing delimiter
 func StripLastDelimiter(str string, delimiter Delimiter) string {
+	if delimiter.ansi {
+		var buffer [16][2]int
+		if sequences := ansiSequences(str, buffer[:0]); len(sequences) > 0 {
+			return stripLastDelimiterAnsi(str, sequences, delimiter)
+		}
+	}
+	return stripLastDelimiter(str, delimiter)
+}
+
+// stripLastDelimiterAnsi removes the delimiter that ends the visible text,
+// keeping the sequences around it
+func stripLastDelimiterAnsi(str string, sequences [][2]int, delimiter Delimiter) string {
+	visible := withoutSequences(str, sequences)
+	length := len(stripLastDelimiter(visible, delimiter))
+	if length == len(visible) {
+		return str
+	}
+
+	// Position in str of the first byte to remove
+	cut, next := length, 0
+	for ; next < len(sequences) && sequences[next][0] <= cut; next++ {
+		cut += sequences[next][1] - sequences[next][0]
+	}
+	var output strings.Builder
+	output.WriteString(str[:cut])
+	for _, seq := range sequences[next:] {
+		output.WriteString(str[seq[0]:seq[1]])
+	}
+	return output.String()
+}
+
+func stripLastDelimiter(str string, delimiter Delimiter) string {
 	if delimiter.str != nil {
 		return strings.TrimSuffix(str, *delimiter.str)
 	}

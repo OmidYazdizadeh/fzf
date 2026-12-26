@@ -3786,6 +3786,9 @@ func (opts *Options) noSeparatorLine() bool {
 // This function can have side-effects and alter some global states.
 // So we run it on fzf.Run and not on ParseOptions.
 func postProcessOptions(opts *Options) error {
+	// Fields are stripped of the last delimiter even if a sequence follows it
+	opts.Delimiter.ansi = opts.Ansi
+
 	if opts.Ambidouble {
 		uniseg.EastAsianAmbiguousWidth = 2
 	}
